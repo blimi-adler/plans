@@ -106,6 +106,9 @@
     </div>
     <div class="toolbar">
       <label class="upload-btn"><button id="uploadBtn">Upload Plan</button><input type="file" id="fileInput" accept="image/*,.pdf"></label>
+      <span id="pageIndicator" class="hint" style="color:#cfe3ea; display:none;"></span>
+      <button id="prevPageBtn" style="display:none;">&larr; Prev Floor/Page</button>
+      <button id="nextPageBtn" style="display:none;">Next Floor/Page &rarr;</button>
       <button id="calibrateBtn" disabled>Set Scale</button>
       <div class="divider"></div>
       <button id="drawAreaBtn" disabled>Draw Area</button>
@@ -134,9 +137,10 @@
       <span class="mono">GETTING STARTED</span>
       <h2>Upload a sprinkler or reflected ceiling plan</h2>
       <ol>
-        <li>Upload the plan (image or PDF).</li>
+        <li>Upload the plan (image or multi-page PDF).</li>
         <li>Set the scale using any known dimension on the drawing.</li>
         <li>Draw the area(s) to cover, then click Auto-Place Heads. Adjust manually after.</li>
+        <li>Use Prev/Next Floor to move through other pages — each page keeps its own scale, areas, and heads.</li>
       </ol>
     </div>
     <div id="stage" style="display:none;"><canvas id="planCanvas"></canvas></div>
@@ -170,7 +174,8 @@
 
     <div class="panel">
       <h3>Live Count</h3>
-      <div class="stat-row"><span class="label">Heads placed</span><span class="value big" id="statHeadCount">0</span></div>
+      <div class="stat-row"><span class="label">Heads — this floor</span><span class="value big" id="statHeadCount">0</span></div>
+      <div class="stat-row"><span class="label">Heads — all floors</span><span class="value big" id="statAllFloorsCount">0</span></div>
       <div class="stat-row"><span class="label">Est. minimum required</span><span class="value" id="statMinRequired">—</span></div>
       <div class="stat-row"><span class="label">Coverage per head (max)</span><span class="value" id="statMaxArea">—</span></div>
       <div class="stat-row"><span class="label">Max spacing / wall dist.</span><span class="value" id="statSpacing">—</span></div>
@@ -218,6 +223,7 @@ let state = {
   calPoints:[],
   hazard:'light',
   showCoverage:false,
+  pdfDoc:null, currentPageNum:1, totalPages:1, pages:{},
 };
 
 const $ = (id) => document.getElementById(id);
@@ -259,37 +265,138 @@ function loadImageFile(file){
     const reader = new FileReader();
     reader.onload = (ev) => {
       const img = new Image();
-      img.onload = () => { state.imageDataUrl = ev.target.result; onImageReady(img); resolve(); };
+      img.onload = () => {
+        state.imageDataUrl = ev.target.result;
+        state.pdfDoc = null; state.totalPages = 1; state.currentPageNum = 1; state.pages = {};
+        onImageReady(img);
+        cacheCurrentPage();
+        updatePageIndicator();
+        resolve();
+      };
       img.src = ev.target.result;
     };
     reader.readAsDataURL(file);
   });
 }
 
-async function loadPdf(file){
-  pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
-  const buf = await file.arrayBuffer();
-  const pdf = await pdfjsLib.getDocument({ data: buf }).promise;
-  const page = await pdf.getPage(1);
+async function renderPdfPageToDataUrl(pageNum){
+  const page = await state.pdfDoc.getPage(pageNum);
   const viewport = page.getViewport({ scale: 2.5 });
   const off = document.createElement('canvas');
   off.width = viewport.width; off.height = viewport.height;
   await page.render({ canvasContext: off.getContext('2d'), viewport }).promise;
-  const dataUrl = off.toDataURL('image/png');
+  return off.toDataURL('image/png');
+}
+
+async function loadPdf(file){
+  pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+  const buf = await file.arrayBuffer();
+  const pdf = await pdfjsLib.getDocument({ data: buf }).promise;
+  state.pdfDoc = pdf;
+  state.totalPages = pdf.numPages;
+  state.currentPageNum = 1;
+  state.pages = {};
+  const dataUrl = await renderPdfPageToDataUrl(1);
   const img = new Image();
-  img.onload = () => { state.imageDataUrl = dataUrl; onImageReady(img); };
+  img.onload = () => {
+    state.imageDataUrl = dataUrl;
+    onImageReady(img);
+    cacheCurrentPage();
+    updatePageIndicator();
+  };
   img.src = dataUrl;
 }
 
-function onImageReady(img){
+function cacheCurrentPage(){
+  state.pages[state.currentPageNum] = {
+    imageDataUrl: state.imageDataUrl,
+    naturalW: state.naturalW,
+    naturalH: state.naturalH,
+    ftPerImgPx: state.ftPerImgPx,
+    heads: state.heads,
+    areas: state.areas,
+  };
+}
+
+function totalHeadsAllPages(){
+  return Object.values(state.pages).reduce((sum, p) => sum + (p.heads ? p.heads.length : 0), 0);
+}
+
+function updatePageIndicator(){
+  const total = state.totalPages || 1;
+  const multiPage = total > 1;
+  $('pageIndicator').style.display = multiPage ? '' : 'none';
+  $('prevPageBtn').style.display = multiPage ? '' : 'none';
+  $('nextPageBtn').style.display = multiPage ? '' : 'none';
+  if (multiPage){
+    $('pageIndicator').textContent = `Page ${state.currentPageNum} / ${total}`;
+    $('prevPageBtn').disabled = state.currentPageNum <= 1;
+    $('nextPageBtn').disabled = state.currentPageNum >= total;
+  }
+}
+
+async function goToPage(n){
+  if (n < 1 || n > state.totalPages || n === state.currentPageNum) return;
+  cacheCurrentPage();
+  const cached = state.pages[n];
+  let dataUrl;
+  if (cached){
+    dataUrl = cached.imageDataUrl;
+  } else if (state.pdfDoc){
+    dataUrl = await renderPdfPageToDataUrl(n);
+  } else {
+    alert('That page was not rendered before this file was saved. Re-upload the original PDF to view it.');
+    return;
+  }
+  const img = new Image();
+  img.onload = () => {
+    state.currentPageNum = n;
+    applyImageToCanvas(img);
+    state.imageDataUrl = dataUrl;
+    if (cached){
+      state.ftPerImgPx = cached.ftPerImgPx;
+      state.heads = cached.heads;
+      state.areas = cached.areas;
+    } else {
+      state.ftPerImgPx = null;
+      state.heads = [];
+      state.areas = [];
+      cacheCurrentPage();
+    }
+    state.currentAreaPoints = [];
+    state.calPoints = [];
+    state.mode = 'place';
+    updateModeButtons();
+    refreshToolbarAvailability();
+    updatePageIndicator();
+    if (state.ftPerImgPx){
+      $('scaleStatus').textContent = `Scale set: 1 pixel ≈ ${state.ftPerImgPx.toFixed(4)} ft. Click "Set Scale" again to recalibrate.`;
+      $('scaleStatus').style.color = '#2f8f5b';
+    } else {
+      $('scaleStatus').textContent = 'Scale not set. Use "Set Scale" once a plan is loaded.';
+      $('scaleStatus').style.color = '';
+    }
+    render(); updateStats();
+  };
+  img.src = dataUrl;
+}
+
+$('prevPageBtn').addEventListener('click', () => goToPage(state.currentPageNum - 1));
+$('nextPageBtn').addEventListener('click', () => goToPage(state.currentPageNum + 1));
+
+function applyImageToCanvas(img){
   state.img = img;
   state.naturalW = img.naturalWidth || img.width;
   state.naturalH = img.naturalHeight || img.height;
+  fitToWidth();
+}
+
+function onImageReady(img){
+  applyImageToCanvas(img);
   state.heads = []; state.areas = []; state.currentAreaPoints = [];
   state.ftPerImgPx = null; state.calPoints = []; state.mode = 'place';
   $('emptyState').style.display = 'none';
   $('stage').style.display = 'block';
-  fitToWidth();
   updateModeButtons();
   refreshToolbarAvailability();
   render(); updateStats();
@@ -535,8 +642,10 @@ function autoPlaceHeads(){
 }
 
 function updateStats(){
+  cacheCurrentPage();
   const h = HAZARD[state.hazard];
   $('statHeadCount').textContent = state.heads.length;
+  $('statAllFloorsCount').textContent = totalHeadsAllPages();
   $('statMaxArea').textContent = `${h.maxArea} ft2 / head`;
   $('statSpacing').textContent = `${h.maxSpacing} ft / ${h.maxWall} ft`;
 
@@ -626,22 +735,41 @@ function renderWarnings(h){
 $('roomAreaInput').addEventListener('input', updateStats);
 
 $('exportCsvBtn').addEventListener('click', () => {
+  cacheCurrentPage();
   const h = HAZARD[state.hazard];
+  const pageNums = Object.keys(state.pages).map(Number).sort((a,b) => a-b);
+  const total = totalHeadsAllPages();
+
   let csv = `Dousefire Sprinkler Head Takeoff\n`;
   csv += `Hazard Classification,${h.label}\n`;
   csv += `Max Area per Head (ft2),${h.maxArea}\n`;
   csv += `Max Spacing (ft),${h.maxSpacing}\n`;
   csv += `Max Wall Distance (ft),${h.maxWall}\n`;
-  csv += `Areas Drawn,${state.areas.length}\n`;
-  csv += `Total Heads,${state.heads.length}\n\n`;
-  csv += `Head #,Source,X (ft),Y (ft)\n`;
-  state.heads.forEach((hd,i) => {
-    const x = state.ftPerImgPx ? (hd.xImg*state.ftPerImgPx).toFixed(2) : 'n/a';
-    const y = state.ftPerImgPx ? (hd.yImg*state.ftPerImgPx).toFixed(2) : 'n/a';
-    csv += `${i+1},${hd.auto ? 'auto' : 'manual'},${x},${y}\n`;
+  csv += `Floors/Pages,${pageNums.length}\n`;
+  csv += `Total Heads (All Floors),${total}\n\n`;
+
+  csv += `Floor/Page Summary\n`;
+  csv += `Floor/Page,Areas Drawn,Heads\n`;
+  pageNums.forEach(n => {
+    const p = state.pages[n];
+    csv += `${n},${(p.areas||[]).length},${(p.heads||[]).length}\n`;
   });
+  csv += `Total,,${total}\n\n`;
+
+  pageNums.forEach(n => {
+    const p = state.pages[n];
+    csv += `Floor/Page ${n} Heads\n`;
+    csv += `Head #,Source,X (ft),Y (ft)\n`;
+    (p.heads||[]).forEach((hd,i) => {
+      const x = p.ftPerImgPx ? (hd.xImg*p.ftPerImgPx).toFixed(2) : 'n/a';
+      const y = p.ftPerImgPx ? (hd.yImg*p.ftPerImgPx).toFixed(2) : 'n/a';
+      csv += `${i+1},${hd.auto ? 'auto' : 'manual'},${x},${y}\n`;
+    });
+    csv += `\n`;
+  });
+
   const blob = new Blob([csv], {type:'text/csv'});
-  const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = 'sprinkler-takeoff.csv'; a.click();
+  const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = 'sprinkler-takeoff-all-floors.csv'; a.click();
 });
 
 $('exportPngBtn').addEventListener('click', () => {
@@ -653,17 +781,15 @@ window.addEventListener('resize', () => { if (state.img){ fitToWidth(); render()
 // ---------- Save / Load Work ----------
 function saveProgress(){
   if (!state.img) return;
+  cacheCurrentPage();
   const data = {
     type: 'dousefire-sprinkler-takeoff-save',
-    version: 1,
+    version: 2,
     savedAt: new Date().toISOString(),
-    imageDataUrl: state.imageDataUrl,
-    naturalW: state.naturalW,
-    naturalH: state.naturalH,
-    ftPerImgPx: state.ftPerImgPx,
     hazard: state.hazard,
-    heads: state.heads,
-    areas: state.areas,
+    currentPageNum: state.currentPageNum,
+    totalPages: state.totalPages,
+    pages: state.pages,
   };
   const blob = new Blob([JSON.stringify(data)], { type: 'application/json' });
   const a = document.createElement('a');
@@ -674,20 +800,41 @@ function saveProgress(){
 }
 
 function restoreProgress(data){
-  if (!data || !data.imageDataUrl){
+  if (!data){ alert('That file doesn\'t look like a saved takeoff file.'); return; }
+
+  // Normalize both the legacy single-page format (v1) and the multi-page format (v2)
+  let pages, totalPages, startPage, hazard;
+  if (data.pages){
+    pages = {};
+    Object.keys(data.pages).forEach(k => { pages[Number(k)] = data.pages[k]; });
+    totalPages = data.totalPages || Object.keys(pages).length || 1;
+    startPage = data.currentPageNum || 1;
+    hazard = data.hazard || 'light';
+  } else if (data.imageDataUrl){
+    pages = { 1: { imageDataUrl: data.imageDataUrl, naturalW: data.naturalW, naturalH: data.naturalH, ftPerImgPx: data.ftPerImgPx, heads: data.heads || [], areas: data.areas || [] } };
+    totalPages = 1;
+    startPage = 1;
+    hazard = data.hazard || 'light';
+  } else {
     alert('That file doesn\'t look like a saved takeoff file (missing plan image data).');
     return;
   }
+
+  const pageData = pages[startPage];
+  if (!pageData || !pageData.imageDataUrl){ alert('The saved starting page is missing its plan image.'); return; }
+
   const img = new Image();
   img.onload = () => {
-    state.img = img;
-    state.imageDataUrl = data.imageDataUrl;
-    state.naturalW = data.naturalW || img.naturalWidth;
-    state.naturalH = data.naturalH || img.naturalHeight;
-    state.ftPerImgPx = data.ftPerImgPx || null;
-    state.hazard = data.hazard || 'light';
-    state.heads = data.heads || [];
-    state.areas = data.areas || [];
+    state.pdfDoc = null;
+    state.pages = pages;
+    state.totalPages = totalPages;
+    state.currentPageNum = startPage;
+    state.hazard = hazard;
+    applyImageToCanvas(img);
+    state.imageDataUrl = pageData.imageDataUrl;
+    state.ftPerImgPx = pageData.ftPerImgPx || null;
+    state.heads = pageData.heads || [];
+    state.areas = pageData.areas || [];
     state.currentAreaPoints = [];
     state.calPoints = [];
     state.mode = 'place';
@@ -696,9 +843,9 @@ function restoreProgress(data){
     buildRefTable();
     $('emptyState').style.display = 'none';
     $('stage').style.display = 'block';
-    fitToWidth();
     updateModeButtons();
     refreshToolbarAvailability();
+    updatePageIndicator();
 
     if (state.ftPerImgPx){
       $('scaleStatus').textContent = `Scale set: 1 pixel ≈ ${state.ftPerImgPx.toFixed(4)} ft. Click "Set Scale" again to recalibrate.`;
@@ -710,7 +857,7 @@ function restoreProgress(data){
     render();
     updateStats();
   };
-  img.src = data.imageDataUrl;
+  img.src = pageData.imageDataUrl;
 }
 
 $('saveProgressBtn').addEventListener('click', saveProgress);
